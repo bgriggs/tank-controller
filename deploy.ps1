@@ -8,7 +8,7 @@
     Hostname or IP address of the Raspberry Pi (default: tank-controller).
 
 .PARAMETER PiUser
-    SSH username on the Pi (default: bgriggs).
+    SSH username on the Pi (e.g. pi). Must match User= in tank-controller.service.
 
 .PARAMETER PiPass
     SSH password. Prefer passing this at runtime rather than storing in source.
@@ -27,7 +27,7 @@ param(
     [string]$PiPass      = '',
     [string]$Runtime     = 'linux-arm64',
     [string]$ServiceName = 'tank-controller',
-    [string]$DeployDir   = "/home/bgriggs/tank-controller"
+    [string]$DeployDir   = "/home/pi/tank-controller"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +42,7 @@ Import-Module Posh-SSH -Force
 
 # ── 2. Publish ────────────────────────────────────────────────────────────────
 # The publish output folder is named 'tank-controller' so SCP creates the right
-# remote directory: /home/bgriggs/tank-controller/
+# remote directory: /home/pi/tank-controller/
 $PublishDir = Join-Path $ScriptDir 'publish' 'tank-controller'
 
 Write-Host "→ Publishing for $Runtime…" -ForegroundColor Cyan
@@ -87,7 +87,7 @@ try {
     Write-Host '→ Uploading application files…' -ForegroundColor Cyan
 
     # Set-SCPItem uploads the tank-controller folder into /home/$PiUser/, producing
-    # the correct path: /home/bgriggs/tank-controller/
+    # the correct path: /home/pi/tank-controller/
     Set-SCPItem -ComputerName $PiHost -Credential $credential -AcceptKey `
         -Path $PublishDir `
         -Destination "/home/$PiUser"
