@@ -54,14 +54,16 @@ Valid changes are written to `appsettings.json`, keeping its comments, and take 
 ### Power LED (System Running)
 | Raspberry Pi         | LED            |
 |----------------------|----------------|
-| GPIO 16 (Pin 36)    | Anode (+)      |
-| GND (Pin 34)        | Cathode (−)    |
+| GPIO 24 (Pin 18)    | Anode (+)      |
+| GND (e.g. Pin 20)   | Cathode (−)    |
 
 ### Heater LED (Heater Active)
 | Raspberry Pi         | LED            |
 |----------------------|----------------|
-| GPIO 13 (Pin 33)    | Anode (+)      |
-| GND (Pin 30)        | Cathode (−)    |
+| GPIO 25 (Pin 22)    | Anode (+)      |
+| GND (e.g. Pin 20)   | Cathode (−)    |
+
+> GPIO 23 (Pin 16) on the current Pi is damaged and stuck low, so the heater LED uses GPIO 25. The pins are set by `SystemRunningLed`, `HeatOnLed` and `RelayGPIOPin` in `appsettings.json`.
 
 ## Example Project
 See https://github.com/bgriggs/pi-temp-relay/tree/main/PiTempControlledRelay for an example connecting to Victron for the temperature and controlling a relay.
