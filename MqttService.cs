@@ -55,6 +55,7 @@ internal sealed class MqttService : BackgroundService
 
     private static readonly TimeSpan RepublishInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ReconnectInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly StatusTracker status;
@@ -81,7 +82,7 @@ internal sealed class MqttService : BackgroundService
         {
             await RunAsync(stoppingToken);
         }
-        catch (Exception ex) when (!(ex is OperationCanceledException && stoppingToken.IsCancellationRequested))
+        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
         {
             // A faulted hosted service stops the whole app, which would also stop heater control
             Logger.LogError(ex, "MQTT stopped after an unexpected error; heater control continues");
@@ -111,11 +112,14 @@ internal sealed class MqttService : BackgroundService
             {
                 try
                 {
+                    // Broker operations get their own timeout rather than the stopping token: canceling a pending MQTTnet
+                    // publish can drop the connection, which would lose the final status and "offline" sent on stop
+                    using var operationTimeout = new CancellationTokenSource(OperationTimeout);
                     if (!client.IsConnected)
                     {
                         await client.ConnectAsync(options, stoppingToken);
-                        await client.SubscribeAsync(topics.ConfigSet, MqttQualityOfServiceLevel.AtLeastOnce, stoppingToken);
-                        await PublishRetainedAsync(client, topics.Availability, Online, stoppingToken);
+                        await client.SubscribeAsync(topics.ConfigSet, MqttQualityOfServiceLevel.AtLeastOnce, operationTimeout.Token);
+                        await PublishRetainedAsync(client, topics.Availability, Online, operationTimeout.Token);
                         Interlocked.Exchange(ref configChanged, 1);
                         Logger.LogInformation("Connected to MQTT broker {Host}:{Port}", settings.Host, settings.Port);
                         failing = false;
@@ -125,7 +129,7 @@ internal sealed class MqttService : BackgroundService
                     {
                         try
                         {
-                            await PublishRetainedAsync(client, topics.Config, JsonSerializer.Serialize(thresholds), stoppingToken);
+                            await PublishRetainedAsync(client, topics.Config, JsonSerializer.Serialize(thresholds), operationTimeout.Token);
                         }
                         catch
                         {
@@ -134,7 +138,7 @@ internal sealed class MqttService : BackgroundService
                         }
                     }
 
-                    await PublishStatusAsync(client, topics, stoppingToken);
+                    await PublishStatusAsync(client, topics, operationTimeout.Token);
                 }
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
@@ -151,9 +155,9 @@ internal sealed class MqttService : BackgroundService
                 await WaitForWakeAsync(client.IsConnected ? RepublishInterval : ReconnectInterval, stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
-            // Stopping
+            // Stopping; MQTTnet doesn't always report an interrupted connect as OperationCanceledException
         }
         finally
         {

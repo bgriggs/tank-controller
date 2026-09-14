@@ -73,6 +73,11 @@ internal class Service : BackgroundService
         var relayControlPin = configuration.GetValue<int>("RelayGPIOPin");
         relayControl.InitializePin(relayControlPin);
         Logger.LogInformation($"Using relay control GPIO pin: {relayControlPin}");
+        // Initial state is off, set before the LEDs so an LED failure can't leave the relay on. The status tracker may
+        // still show the relay on from before a restart (e.g. after a power loss), and the temperature when it actually
+        // went off isn't known.
+        relayControl.TurnOff();
+        statusTracker.RecordRelayOff(temperatureF: null);
 
         var heatOnLed = configuration.GetValue<int>("HeatOnLed");
         Logger.LogInformation($"Heat ON LED: {heatOnLed}");
@@ -80,11 +85,6 @@ internal class Service : BackgroundService
         Logger.LogInformation($"System running LED: {systemRunningLed}");
         systemLed.InitializePin(systemRunningLed);
         heatLed.InitializePin(heatOnLed);
-
-        // Initial state is off. The status tracker may still show the relay on from before a restart
-        // (e.g. after a power loss), and the temperature when it actually went off isn't known.
-        relayControl.TurnOff();
-        statusTracker.RecordRelayOff(temperatureF: null);
         heatLed.TurnOff();
         double? lastTemperature = null;
 
@@ -111,8 +111,9 @@ internal class Service : BackgroundService
                 {
                     var wasOn = relayControl.IsOn;
                     relayControl.TurnOn();
-                    heatLed.TurnOn();
+                    // Record right after switching, so an LED failure can't leave the status out of step with the relay
                     statusTracker.RecordRelayOn(temperature!.Value);
+                    heatLed.TurnOn();
                     if (!wasOn)
                         Logger.LogInformation($"Relay turned on: {temperature} <= {tempThresholdF}");
                 }
@@ -122,8 +123,8 @@ internal class Service : BackgroundService
                 {
                     var wasOn = relayControl.IsOn;
                     relayControl.TurnOff();
-                    heatLed.TurnOff();
                     statusTracker.RecordRelayOff(temperature!.Value);
+                    heatLed.TurnOff();
                     if (wasOn)
                         Logger.LogInformation($"Relay turned off: {temperature} > {tempThresholdOffDefF}");
                 }

@@ -18,7 +18,7 @@ public sealed class MqttServiceTests
 
     private readonly string directory = Directory.CreateTempSubdirectory("tank-mqtt-").FullName;
     private readonly StatusTracker status = new();
-    private readonly int port = GetFreePort();
+    private int port;
     private string appSettingsPath = null!;
     private MqttServer server = null!;
     private IConfigurationRoot config = null!;
@@ -28,15 +28,7 @@ public sealed class MqttServiceTests
     [TestInitialize]
     public async Task InitializeAsync()
     {
-        var serverFactory = new MqttServerFactory();
-        var serverOptions = serverFactory.CreateServerOptionsBuilder()
-            .WithDefaultEndpoint()
-            .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
-            .WithDefaultEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
-            .WithDefaultEndpointPort(port)
-            .Build();
-        server = serverFactory.CreateMqttServer(serverOptions);
-        await server.StartAsync();
+        await StartBrokerAsync();
 
         appSettingsPath = Path.Combine(directory, "appsettings.json");
         File.WriteAllText(appSettingsPath, $$"""
@@ -55,10 +47,14 @@ public sealed class MqttServiceTests
     [TestCleanup]
     public async Task CleanupAsync()
     {
-        await service.StopAsync(CancellationToken.None);
-        service.Dispose();
-        dashboard.Dispose();
-        server.Dispose();
+        // Null checks keep a failed initialization's own error visible
+        if (service is not null)
+        {
+            await service.StopAsync(CancellationToken.None);
+            service.Dispose();
+        }
+        dashboard?.Dispose();
+        server?.Dispose();
         (config as IDisposable)?.Dispose();
         status.Dispose();
         Directory.Delete(directory, recursive: true);
@@ -162,7 +158,20 @@ public sealed class MqttServiceTests
     }
 
     [TestMethod]
-    public async Task PublishesOffline_AndDisconnectsCleanly_WhenStopped()
+    public async Task KeepsPublishingStatus_WhenThresholdsCantBeRead()
+    {
+        // A quoted number is fine for the app's configuration binder, but the editor can't replace it in place
+        File.WriteAllText(appSettingsPath, File.ReadAllText(appSettingsPath).Replace("\"TempThresholdDegF\": 34,", "\"TempThresholdDegF\": \"34\","));
+        status.UpdateTemperature(40);
+
+        await StartServiceAsync();
+
+        await dashboard.WaitForAsync(Topic("status"), m => m.Payload.Contains("\"currentTemperatureF\":40"));
+        Assert.IsFalse(dashboard.Snapshot().Any(m => m.Topic == Topic("config")));
+    }
+
+    [TestMethod]
+    public async Task PublishesFinalStatusThenOffline_AndDisconnectsCleanly_WhenStopped()
     {
         var serviceDisconnect = new TaskCompletionSource<MqttClientDisconnectType>(TaskCreationOptions.RunContinuationsAsynchronously);
         server.ClientDisconnectedAsync += e =>
@@ -172,11 +181,17 @@ public sealed class MqttServiceTests
             return Task.CompletedTask;
         };
         await StartServiceAsync();
-        await dashboard.WaitForAsync(Topic("availability"), m => m.Payload == "online");
+        await dashboard.WaitForAsync(Topic("status"));
+        var statusesBeforeStop = dashboard.Snapshot().Count(m => m.Topic == Topic("status"));
 
         await service.StopAsync(CancellationToken.None);
 
         await dashboard.WaitForAsync(Topic("availability"), m => m.Payload == "offline");
+        var messages = dashboard.Snapshot();
+        Assert.IsGreaterThan(statusesBeforeStop, messages.Count(m => m.Topic == Topic("status")));
+        Assert.IsLessThan(
+            messages.FindLastIndex(m => m.Topic == Topic("availability") && m.Payload == "offline"),
+            messages.FindLastIndex(m => m.Topic == Topic("status")));
         // The broker publishes the same "offline" last will on an unclean drop, so check the service disconnected itself
         Assert.AreEqual(MqttClientDisconnectType.Clean, await serviceDisconnect.Task.WaitAsync(WaitTimeout));
     }
@@ -197,6 +212,31 @@ public sealed class MqttServiceTests
 
     private Task StartServiceAsync() => service.StartAsync(CancellationToken.None);
 
+    /// <summary>Starts the broker on a free loopback port, choosing again if another test takes the port first.</summary>
+    private async Task StartBrokerAsync()
+    {
+        var serverFactory = new MqttServerFactory();
+        for (var attempt = 1; ; attempt++)
+        {
+            port = GetFreePort();
+            server = serverFactory.CreateMqttServer(serverFactory.CreateServerOptionsBuilder()
+                .WithDefaultEndpoint()
+                .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
+                .WithDefaultEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
+                .WithDefaultEndpointPort(port)
+                .Build());
+            try
+            {
+                await server.StartAsync();
+                return;
+            }
+            catch (Exception ex) when (attempt < 5 && (ex is SocketException || ex.InnerException is SocketException))
+            {
+                server.Dispose();
+            }
+        }
+    }
+
     private static string Topic(string name) => $"{Prefix}/{name}";
 
     private static int GetFreePort()
@@ -208,7 +248,7 @@ public sealed class MqttServiceTests
 
     private sealed record Received(string Topic, string Payload, bool Retain);
 
-    /// <summary>MQTT client subscribed to every test topic that keeps what it receives.</summary>
+    /// <summary>MQTT client subscribed to every test topic that keeps what it receives, in arrival order.</summary>
     private sealed class RecordingClient : IDisposable
     {
         private readonly IMqttClient client = new MqttClientFactory().CreateMqttClient();
@@ -238,6 +278,14 @@ public sealed class MqttServiceTests
 
         public Task PublishAsync(string topic, string payload, bool retain = false) =>
             client.PublishStringAsync(topic, payload, MqttQualityOfServiceLevel.AtLeastOnce, retain, CancellationToken.None);
+
+        public List<Received> Snapshot()
+        {
+            lock (messages)
+            {
+                return [.. messages];
+            }
+        }
 
         public async Task<Received> WaitForAsync(string topic, Func<Received, bool>? matches = null)
         {

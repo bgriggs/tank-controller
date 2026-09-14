@@ -38,7 +38,7 @@ mosquitto_pub -h tank-controller -t rv/tank-controller/config/set -m '{"TempThre
 ```
 The heater turns on at or below `TempThresholdDegF` and off above `TempThresholdOffDegF`. Both must be numbers from -40 to 120, and `TempThresholdOffDegF` can't be below `TempThresholdDegF`. A change is all or nothing: if any value is invalid, nothing changes.
 
-Valid changes are written to `appsettings.json`, keeping its comments, and take effect within a second. Applying them restarts the control loop, so a relay that is on switches off and, if it's still cold enough, straight back on. Don't set the retain flag. A retained change is applied only if the service is connected when it's sent. It then stays on the broker and is rejected each time the service reconnects, so it can't undo later changes, until you clear it with `mosquitto_pub -h tank-controller -t rv/tank-controller/config/set -r -n`. `deploy.ps1` keeps the thresholds currently on the Pi, so a deploy doesn't undo changes made over MQTT.
+Valid changes are written to `appsettings.json`, keeping its comments, and take effect within a second. Applying them restarts the control loop, so a relay that is on switches off and, if it's still cold enough, straight back on. Don't set the retain flag. A retained change is applied only if the service is connected when it's sent. It then stays on the broker and is rejected each time the service reconnects, so it can't undo later changes, until you clear it with `mosquitto_pub -h tank-controller -t rv/tank-controller/config/set -r -n`. `deploy.ps1` keeps the thresholds currently on the Pi, so a deploy doesn't undo changes made over MQTT; pass `-ResetThresholds` to deploy the repo's values instead.
 
 ## Connections
 
