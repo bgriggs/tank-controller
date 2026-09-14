@@ -64,9 +64,13 @@ public sealed class StatusTracker : IDisposable
 
     // ── Writer API (called from the background Service thread) ───────────────
 
+    /// <summary>Raised after the temperature is updated or the relay state changes, outside the lock.</summary>
+    public event Action? Changed;
+
     public void UpdateTemperature(double temperatureF)
     {
         lock (_lock) _currentTemperatureF = temperatureF;
+        Changed?.Invoke();
     }
 
     /// <summary>Records a relay-on transition only when the relay was previously off.</summary>
@@ -79,6 +83,7 @@ public sealed class StatusTracker : IDisposable
             Append(new RelayEvent(_timeProvider.GetUtcNow().UtcDateTime, IsOn: true, temperatureF));
         }
         Save(); // snapshot taken inside Save(); I/O outside the lock
+        Changed?.Invoke();
     }
 
     /// <summary>
@@ -94,6 +99,7 @@ public sealed class StatusTracker : IDisposable
             Append(new RelayEvent(_timeProvider.GetUtcNow().UtcDateTime, IsOn: false, temperatureF));
         }
         Save();
+        Changed?.Invoke();
     }
 
     // ── Reader API (called from HTTP request threads) ────────────────────────

@@ -62,9 +62,9 @@ Write-Host "→ Connecting to $PiUser@$PiHost…" -ForegroundColor Cyan
 $session = New-SSHSession -ComputerName $PiHost -Credential $credential -AcceptKey -Force
 
 # Helper: run a command on the Pi, optionally with sudo (password piped via stdin)
-function Invoke-Pi ([string]$Command, [switch]$Sudo) {
+function Invoke-Pi ([string]$Command, [switch]$Sudo, [int]$TimeOut = 60) {
     $cmd = $Sudo ? "echo '$PiPass' | sudo -S bash -c '$Command'" : $Command
-    $r   = Invoke-SSHCommand -SSHSession $session -Command $cmd
+    $r   = Invoke-SSHCommand -SSHSession $session -Command $cmd -TimeOut $TimeOut
     if ($r.ExitStatus -ne 0) {
         Write-Warning "  [exit $($r.ExitStatus)] $($r.Error)"
     }
@@ -76,12 +76,35 @@ try {
     # ── 4. Prepare target directory ──────────────────────────────────────────
     Write-Host '→ Preparing target directory…' -ForegroundColor Cyan
 
+    # MQTT broker for status and threshold changes, anonymous on the LAN (see README). Installed before the service
+    # stops, so heater control keeps running during a slow apt install.
+    Write-Host '→ Ensuring Mosquitto MQTT broker…' -ForegroundColor Cyan
+    Invoke-Pi 'command -v mosquitto >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y mosquitto mosquitto-clients)' -Sudo -TimeOut 600
+    Invoke-Pi 'printf "listener 1883\nallow_anonymous true\n" > /etc/mosquitto/conf.d/tank-controller.conf' -Sudo
+    Invoke-Pi 'systemctl enable mosquitto && systemctl restart mosquitto' -Sudo
+
     # Stop any running instance (ignore failure if not yet installed)
     Invoke-Pi "systemctl stop $ServiceName 2>/dev/null; true" -Sudo
 
     # Create deploy dir and ensure gpio group membership for interactive use
     Invoke-Pi "mkdir -p $DeployDir && chown $PiUser`:$PiUser $DeployDir" -Sudo
     Invoke-Pi "usermod -aG gpio $PiUser" -Sudo
+
+    # Thresholds may have been changed over MQTT; carry the Pi's values into a fresh copy of appsettings.json, so values
+    # merged by an earlier deploy (possibly to another Pi) never leak into this one
+    $remoteSettings = (Invoke-Pi "cat $DeployDir/appsettings.json 2>/dev/null || true").Output -join "`n"
+    $settingsPath = Join-Path $PublishDir 'appsettings.json'
+    Copy-Item (Join-Path $ScriptDir 'appsettings.json') $settingsPath -Force
+    $settings = [System.IO.File]::ReadAllText($settingsPath)
+    foreach ($name in 'TempThresholdDegF', 'TempThresholdOffDegF') {
+        $pattern = [regex]('("' + $name + '"\s*:\s*)(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+        $remote = $pattern.Match($remoteSettings)
+        if ($remote.Success) {
+            $settings = $pattern.Replace($settings, '${1}' + $remote.Groups[2].Value, 1)
+            Write-Host "  Keeping $name = $($remote.Groups[2].Value) from the Pi"
+        }
+    }
+    [System.IO.File]::WriteAllText($settingsPath, $settings)
 
     # ── 5. Upload application ─────────────────────────────────────────────────
     Write-Host '→ Uploading application files…' -ForegroundColor Cyan

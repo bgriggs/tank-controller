@@ -11,7 +11,8 @@ User=pi
 SupplementaryGroups=gpio
 WorkingDirectory=/home/pi/tank-controller
 ExecStart=/home/pi/tank-controller/TankController
-Restart=on-failure
+# Restart even after a clean exit: a background service that fails stops the app with exit code 0
+Restart=always
 RestartSec=10
 KillSignal=SIGTERM
 TimeoutStopSec=30

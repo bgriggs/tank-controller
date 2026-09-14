@@ -18,6 +18,9 @@ builder.Services.AddSingleton<IRelayControl, RpiRelay>();
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("SystemLed");
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("HeatLed");
 builder.Services.AddSingleton<ITemperature, VictronTemp>();
+builder.Services.AddSingleton(new ConfigEditor(Path.Combine(builder.Environment.ContentRootPath, "appsettings.json")));
+// Hosted services stop in reverse order: MQTT is registered first so it stops after heater control and publishes the final relay state
+builder.Services.AddHostedService<MqttService>();
 builder.Services.AddHostedService<Service>();
 
 // Listen on port 80 (AmbientCapabilities=CAP_NET_BIND_SERVICE set in the systemd unit)

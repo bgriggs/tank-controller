@@ -14,6 +14,7 @@
 		<PackageReference Include="NLog.Extensions.Hosting" Version="6.2.0" />
 		<PackageReference Include="NLog.Extensions.Logging" Version="6.2.0" />
 		<PackageReference Include="BigMission.VictronSdk" Version="1.0.0" />
+		<PackageReference Include="MQTTnet" Version="5.2.0.1603" />
 		<PackageReference Include="System.Device.Gpio" Version="4.2.0" />
 	</ItemGroup>
 

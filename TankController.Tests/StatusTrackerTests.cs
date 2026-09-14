@@ -114,6 +114,22 @@ public sealed class StatusTrackerTests
     // ── Monthly runtime ──────────────────────────────────────────────────────
 
     [TestMethod]
+    public void Changed_IsRaisedForTemperatureAndRelayChanges_ButNotDuplicates()
+    {
+        using var tracker = CreateTracker();
+        var changes = 0;
+        tracker.Changed += () => changes++;
+
+        tracker.UpdateTemperature(33);
+        tracker.RecordRelayOn(33);
+        tracker.RecordRelayOn(33);
+        tracker.RecordRelayOff(37);
+        tracker.RecordRelayOff(37);
+
+        Assert.AreEqual(3, changes);
+    }
+
+    [TestMethod]
     public void MonthlyRuntime_SumsCompletedOnPeriods()
     {
         using var tracker = CreateTracker();
