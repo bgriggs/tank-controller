@@ -250,10 +250,13 @@
           const badge = e.isOn
             ? '<span class="badge badge-on">ON</span>'
             : '<span class="badge badge-off">OFF</span>';
+          const temperature = e.temperatureF != null
+            ? `${e.temperatureF.toFixed(1)}&thinsp;°F &nbsp;/&nbsp; ${fToC(e.temperatureF)}&thinsp;°C`
+            : '—';
           return `<tr>
             <td>${fmt(e.timestamp)}</td>
             <td>${badge}</td>
-            <td>${e.temperatureF.toFixed(1)}&thinsp;°F &nbsp;/&nbsp; ${fToC(e.temperatureF)}&thinsp;°C</td>
+            <td>${temperature}</td>
           </tr>`;
         }).join('');
       } else {

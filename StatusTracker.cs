@@ -3,8 +3,11 @@ using Microsoft.Extensions.Logging;
 
 namespace TankController;
 
-/// <summary>A single relay on/off transition with the temperature at the time.</summary>
-public sealed record RelayEvent(DateTime Timestamp, bool IsOn, double TemperatureF);
+/// <summary>
+/// A single relay on/off transition with the temperature at the time, or <c>null</c> when it isn't known
+/// (the relay was switched off at startup after an unclean stop).
+/// </summary>
+public sealed record RelayEvent(DateTime Timestamp, bool IsOn, double? TemperatureF);
 
 /// <summary>Point-in-time snapshot returned to the web dashboard.</summary>
 public sealed record StatusSnapshot(
@@ -78,8 +81,11 @@ public sealed class StatusTracker : IDisposable
         Save(); // snapshot taken inside Save(); I/O outside the lock
     }
 
-    /// <summary>Records a relay-off transition only when the relay was previously on.</summary>
-    public void RecordRelayOff(double temperatureF)
+    /// <summary>
+    /// Records a relay-off transition only when the relay was previously on. Pass <c>null</c> when the
+    /// temperature at the time isn't known.
+    /// </summary>
+    public void RecordRelayOff(double? temperatureF)
     {
         lock (_lock)
         {
@@ -196,6 +202,11 @@ public sealed class StatusTracker : IDisposable
 
     private void Append(RelayEvent ev)
     {
+        // The Pi has no real-time clock, so after a power loss its clock can start behind the newest saved
+        // event until time sync catches up. Keep events in order so the runtime calculation stays correct.
+        if (_events.Last is { } newest && ev.Timestamp < newest.Value.Timestamp)
+            ev = ev with { Timestamp = newest.Value.Timestamp };
+
         _events.AddLast(ev);
         if (_events.Count > MaxStoredEvents)
             _events.RemoveFirst();
@@ -238,7 +249,8 @@ public sealed class StatusTracker : IDisposable
             }
         }
 
-        if (onSince is not null)
+        // An event can be stamped ahead of the clock (see Append); don't count negative time.
+        if (onSince is not null && now > onSince.Value)
             totalSeconds += (now - onSince.Value).TotalSeconds;
 
         return (

@@ -195,6 +195,38 @@ public sealed class StatusTrackerTests
         Assert.AreEqual(66.7, snapshot.MonthlyOnPercent);
     }
 
+    // ── Clock behind the newest event (Pi without a real-time clock) ─────────
+
+    [TestMethod]
+    public void RecordRelayOff_WhenClockIsBehindNewestEvent_StampsAtNewestEvent()
+    {
+        var lastOn = Start.UtcDateTime.AddMinutes(30);
+        WritePersistedState(relayIsOn: true, lastTemperatureF: 33, new RelayEvent(lastOn, IsOn: true, 33));
+        using var tracker = CreateTracker(persist: true);
+
+        tracker.RecordRelayOff(temperatureF: null);
+
+        var snapshot = tracker.GetSnapshot();
+        Assert.AreEqual(new RelayEvent(lastOn, IsOn: false, TemperatureF: null), snapshot.RecentEvents[0]);
+        Assert.AreEqual(0.0, snapshot.MonthlyOnHours);
+    }
+
+    [TestMethod]
+    public void MonthlyRuntime_DoesNotCountNegativeTime_WhenOngoingPeriodStartsAfterNow()
+    {
+        WritePersistedState(
+            relayIsOn: false,
+            lastTemperatureF: 37,
+            new RelayEvent(Start.UtcDateTime.AddMinutes(30), IsOn: true, 33),
+            new RelayEvent(Start.UtcDateTime.AddMinutes(40), IsOn: false, 37));
+        using var tracker = CreateTracker(persist: true);
+
+        tracker.RecordRelayOn(33);
+
+        // Only the completed 10-minute period counts; the ongoing one is stamped 40 minutes ahead of the clock.
+        Assert.AreEqual(0.2, tracker.GetSnapshot().MonthlyOnHours);
+    }
+
     // ── Persistence ──────────────────────────────────────────────────────────
 
     [TestMethod]
@@ -234,6 +266,23 @@ public sealed class StatusTrackerTests
         var snapshot = restored.GetSnapshot();
         Assert.IsTrue(snapshot.RelayIsOn);
         Assert.HasCount(1, snapshot.RecentEvents);
+    }
+
+    [TestMethod]
+    public void Persistence_RestoresRelayOffEventWithUnknownTemperature()
+    {
+        using (var tracker = CreateTracker(persist: true))
+        {
+            tracker.RecordRelayOn(33);
+            time.Advance(TimeSpan.FromMinutes(5));
+            tracker.RecordRelayOff(temperatureF: null);
+        }
+
+        using var restored = CreateTracker(persist: true);
+        var snapshot = restored.GetSnapshot();
+
+        Assert.IsFalse(snapshot.RelayIsOn);
+        Assert.AreEqual(new RelayEvent(Start.UtcDateTime.AddMinutes(5), IsOn: false, TemperatureF: null), snapshot.RecentEvents[0]);
     }
 
     [TestMethod]

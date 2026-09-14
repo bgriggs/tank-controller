@@ -208,4 +208,71 @@ public sealed class ServiceTests
         CollectionAssert.AreEqual(new[] { 26 }, harness.Relay.InitializedPins);
         Assert.AreEqual(1, harness.Relay.TurnOffCount);
     }
+
+    [TestMethod]
+    public async Task Start_RecordsRelayOff_WhenTrackerStillShowsItOnFromBeforeRestart()
+    {
+        await using var harness = new ServiceHarness();
+        harness.Tracker.RecordRelayOn(30);
+
+        await harness.StartAsync();
+
+        var snapshot = harness.Tracker.GetSnapshot();
+        Assert.IsFalse(snapshot.RelayIsOn);
+        Assert.AreEqual(new RelayEvent(harness.Time.GetUtcNow().UtcDateTime, IsOn: false, TemperatureF: null), snapshot.RecentEvents[0]);
+    }
+
+    [TestMethod]
+    public async Task Stop_RecordsRelayOff_WithLastReading()
+    {
+        await using var harness = new ServiceHarness();
+        await harness.StartAsync();
+        await harness.ReadAsync(30);
+        await harness.NextIntervalAsync();
+        await harness.ReadAsync(34.2);
+        await harness.NextIntervalAsync();
+
+        await harness.StopAsync();
+
+        var snapshot = harness.Tracker.GetSnapshot();
+        Assert.IsFalse(snapshot.RelayIsOn);
+        Assert.IsFalse(snapshot.RecentEvents[0].IsOn);
+        Assert.AreEqual(34.2, snapshot.RecentEvents[0].TemperatureF);
+    }
+
+    [TestMethod]
+    public async Task ConfigurationReload_WithReadingInHysteresisBand_ShowsRelayOff()
+    {
+        await using var harness = new ServiceHarness();
+        await harness.StartAsync();
+        await harness.ReadAsync(30);
+        await harness.NextIntervalAsync();
+
+        harness.Configuration.Reload();
+        await harness.Temperature.WaitForReadAsync();
+        await harness.ReadAsync(34.2);
+
+        Assert.IsFalse(harness.Relay.IsOn);
+        var snapshot = harness.Tracker.GetSnapshot();
+        Assert.IsFalse(snapshot.RelayIsOn);
+        // A single off event, recorded with the last reading when the loop stopped for the reload.
+        Assert.HasCount(2, snapshot.RecentEvents);
+        Assert.IsFalse(snapshot.RecentEvents[0].IsOn);
+        Assert.AreEqual(30.0, snapshot.RecentEvents[0].TemperatureF);
+    }
+
+    [TestMethod]
+    public async Task Stop_AfterMissingReading_RecordsRelayOffWithLastValidReading()
+    {
+        await using var harness = new ServiceHarness();
+        await harness.StartAsync();
+        await harness.ReadAsync(30);
+        await harness.NextIntervalAsync();
+        await harness.ReadAsync(null);
+        await harness.NextIntervalAsync();
+
+        await harness.StopAsync();
+
+        Assert.AreEqual(30.0, harness.Tracker.GetSnapshot().RecentEvents[0].TemperatureF);
+    }
 }

@@ -81,9 +81,12 @@ internal class Service : BackgroundService
         systemLed.InitializePin(systemRunningLed);
         heatLed.InitializePin(heatOnLed);
 
-        // Initial state is off
+        // Initial state is off. The status tracker may still show the relay on from before a restart
+        // (e.g. after a power loss), and the temperature when it actually went off isn't known.
         relayControl.TurnOff();
+        statusTracker.RecordRelayOff(temperatureF: null);
         heatLed.TurnOff();
+        double? lastTemperature = null;
 
         using var watchdog = timeProvider.CreateTimer(_ =>
         {
@@ -98,7 +101,10 @@ internal class Service : BackgroundService
                 var temperature = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
 
                 if (temperature.HasValue)
+                {
+                    lastTemperature = temperature;
                     statusTracker.UpdateTemperature(temperature.Value);
+                }
 
                 // Turn on relay if temperature is at or below the on threshold
                 if (temperature <= tempThresholdF)
@@ -146,6 +152,7 @@ internal class Service : BackgroundService
 
         watchdog.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         relayControl.TurnOff();
+        statusTracker.RecordRelayOff(lastTemperature);
         heatLed.TurnOff();
         systemLed.TurnOff();
     }
