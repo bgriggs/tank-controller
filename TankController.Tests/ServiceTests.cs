@@ -164,8 +164,7 @@ public sealed class ServiceTests
         harness.Configuration["TempThresholdDegF"] = "40";
         harness.Configuration["TempThresholdOffDegF"] = "42";
         harness.Configuration.Reload();
-        // Answer the in-flight reading so the loop can observe the restart.
-        harness.Temperature.Supply(null);
+        // The reload cancels the in-flight reading, and the loop restarts and requests a new one.
         await harness.Temperature.WaitForReadAsync();
 
         CollectionAssert.AreEqual(new[] { 26, 5 }, harness.Relay.InitializedPins);
@@ -173,5 +172,40 @@ public sealed class ServiceTests
         await harness.ReadAsync(38);
 
         Assert.IsTrue(harness.Relay.IsOn);
+    }
+
+    [TestMethod]
+    public async Task OffThresholdBelowOnThreshold_DoesNotToggleRelay()
+    {
+        await using var harness = new ServiceHarness();
+        harness.Configuration["TempThresholdOffDegF"] = "33";
+        await harness.StartAsync();
+
+        await harness.ReadAsync(33.5);
+
+        Assert.IsTrue(harness.Relay.IsOn);
+        Assert.AreEqual(1, harness.Relay.TurnOffCount); // only the startup turn-off
+    }
+
+    [TestMethod]
+    public async Task CanceledReadNotCausedByShutdown_IsHandledAsSensorError()
+    {
+        await using var harness = new ServiceHarness();
+        await harness.StartAsync();
+        await harness.ReadAsync(30);
+        await harness.NextIntervalAsync();
+
+        await harness.FailReadAsync(new OperationCanceledException());
+
+        Assert.IsFalse(harness.SystemLed.IsOn);
+        Assert.IsTrue(harness.Relay.IsOn);
+
+        await harness.NextIntervalAsync();
+        await harness.ReadAsync(30);
+
+        // A loop restart would have re-initialized the pins and turned the relay off.
+        Assert.IsTrue(harness.SystemLed.IsOn);
+        CollectionAssert.AreEqual(new[] { 26 }, harness.Relay.InitializedPins);
+        Assert.AreEqual(1, harness.Relay.TurnOffCount);
     }
 }

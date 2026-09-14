@@ -67,12 +67,10 @@ internal sealed class ServiceHarness : IAsyncDisposable
         await Temperature.WaitForReadAsync();
     }
 
-    /// <summary>Stops the service, answering any pending reading so the loop can observe cancellation.</summary>
+    /// <summary>Stops the service and waits for the loop to shut down, canceling any pending reading.</summary>
     public async Task StopAsync()
     {
-        var stopping = Service.StopAsync(CancellationToken.None);
-        Temperature.Supply(null);
-        await stopping.WaitAsync(SignalExtensions.SignalTimeout);
+        await Service.StopAsync(CancellationToken.None).WaitAsync(SignalExtensions.SignalTimeout);
     }
 
     public async ValueTask DisposeAsync()

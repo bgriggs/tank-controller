@@ -66,6 +66,8 @@ internal class Service : BackgroundService
         Logger.LogInformation($"Using temp threshold: {tempThresholdF}F");
         var tempThresholdOffDefF = configuration.GetValue<double>("TempThresholdOffDegF");
         Logger.LogInformation($"Using temp threshold off: {tempThresholdOffDefF}F");
+        if (tempThresholdOffDefF < tempThresholdF)
+            Logger.LogWarning($"Temp threshold off ({tempThresholdOffDefF}F) is below temp threshold ({tempThresholdF}F); it is ignored and the relay switches at {tempThresholdF}F with no hysteresis");
         var sensorId = configuration.GetValue<byte>("SensorVRMInstance");
         Logger.LogInformation($"Using VRM sensor ID: {sensorId}");
         var relayControlPin = configuration.GetValue<int>("RelayGPIOPin");
@@ -93,33 +95,37 @@ internal class Service : BackgroundService
         {
             try
             {
-                var temperature = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger);
+                var temperature = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
 
                 if (temperature.HasValue)
                     statusTracker.UpdateTemperature(temperature.Value);
 
-                // Turn on relay if temperature is below threshold
+                // Turn on relay if temperature is at or below the on threshold
                 if (temperature <= tempThresholdF)
                 {
+                    var wasOn = relayControl.IsOn;
                     relayControl.TurnOn();
                     heatLed.TurnOn();
                     statusTracker.RecordRelayOn(temperature!.Value);
-                    Logger.LogInformation($"Relay turned on: {temperature} < {tempThresholdF}");
+                    if (!wasOn)
+                        Logger.LogInformation($"Relay turned on: {temperature} <= {tempThresholdF}");
                 }
-
-                // Turn off relay if temperature is above threshold
-                if (temperature > tempThresholdOffDefF)
+                // Turn off relay if temperature is above the off threshold. Only checked when the on
+                // condition is false, so an off threshold set below the on threshold can't toggle the relay.
+                else if (temperature > tempThresholdOffDefF)
                 {
+                    var wasOn = relayControl.IsOn;
                     relayControl.TurnOff();
                     heatLed.TurnOff();
                     statusTracker.RecordRelayOff(temperature!.Value);
-                    Logger.LogInformation($"Relay turned off: {temperature} <= {tempThresholdOffDefF}");
+                    if (wasOn)
+                        Logger.LogInformation($"Relay turned off: {temperature} > {tempThresholdOffDefF}");
                 }
 
                 systemLed.TurnOn();
                 watchdog.Change(TimeSpan.FromMilliseconds(intervalMs * 2), Timeout.InfiniteTimeSpan);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 break;
             }
