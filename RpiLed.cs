@@ -13,7 +13,14 @@ public interface ILedControl
 internal class RpiLed : ILedControl
 {
     public int GpioPin { get; private set; }
-    private readonly GpioController controller = new();
+    private readonly GpioController controller;
+
+    public RpiLed() : this(new GpioController()) { }
+
+    internal RpiLed(GpioController controller)
+    {
+        this.controller = controller;
+    }
 
     public void InitializePin(int gpioPin)
     {

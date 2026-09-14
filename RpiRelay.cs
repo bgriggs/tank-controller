@@ -17,7 +17,14 @@ internal class RpiRelay : IRelayControl
 {
     public bool IsOn { get; private set; }
     public int GpioPin { get; private set; }
-    private readonly GpioController controller = new();
+    private readonly GpioController controller;
+
+    public RpiRelay() : this(new GpioController()) { }
+
+    internal RpiRelay(GpioController controller)
+    {
+        this.controller = controller;
+    }
 
     public void InitializePin(int gpioPin)
     {

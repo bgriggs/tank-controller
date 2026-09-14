@@ -5,12 +5,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
+		<!-- The test project and deploy.ps1's publish output live under this folder; keep them out of the app's default globs. -->
+		<DefaultItemExcludes>$(DefaultItemExcludes);TankController.Tests/**;publish/**</DefaultItemExcludes>
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="NLog" Version="6.1.1" />
-		<PackageReference Include="NLog.Extensions.Hosting" Version="6.1.2" />
-		<PackageReference Include="NLog.Extensions.Logging" Version="6.1.2" />
+		<PackageReference Include="NLog" Version="6.2.0" />
+		<PackageReference Include="NLog.Extensions.Hosting" Version="6.2.0" />
+		<PackageReference Include="NLog.Extensions.Logging" Version="6.2.0" />
 		<PackageReference Include="BigMission.VictronSdk" Version="1.0.0" />
 		<PackageReference Include="System.Device.Gpio" Version="4.2.0" />
 	</ItemGroup>

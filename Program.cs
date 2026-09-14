@@ -8,10 +8,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddNLog();
 
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<StatusTracker>(sp =>
     new StatusTracker(
         dataFilePath: Path.Combine(AppContext.BaseDirectory, "data", "relay-events.json"),
-        logger: sp.GetRequiredService<ILogger<StatusTracker>>()));
+        logger: sp.GetRequiredService<ILogger<StatusTracker>>(),
+        timeProvider: sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<IRelayControl, RpiRelay>();
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("SystemLed");
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("HeatLed");

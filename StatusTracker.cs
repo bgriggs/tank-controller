@@ -35,6 +35,7 @@ public sealed class StatusTracker : IDisposable
 
     private readonly string? _dataFilePath;
     private readonly ILogger<StatusTracker>? _logger;
+    private readonly TimeProvider _timeProvider;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -47,10 +48,12 @@ public sealed class StatusTracker : IDisposable
     ///   which is the default used by unit tests.
     /// </param>
     /// <param name="logger">Optional logger for load/save diagnostics.</param>
-    public StatusTracker(string? dataFilePath = null, ILogger<StatusTracker>? logger = null)
+    /// <param name="timeProvider">Clock used to timestamp events; defaults to <see cref="TimeProvider.System"/>.</param>
+    public StatusTracker(string? dataFilePath = null, ILogger<StatusTracker>? logger = null, TimeProvider? timeProvider = null)
     {
         _dataFilePath = dataFilePath;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
 
         if (_dataFilePath is not null)
             Load();
@@ -70,7 +73,7 @@ public sealed class StatusTracker : IDisposable
         {
             if (_relayIsOn) return;
             _relayIsOn = true;
-            Append(new RelayEvent(DateTime.UtcNow, IsOn: true, temperatureF));
+            Append(new RelayEvent(_timeProvider.GetUtcNow().UtcDateTime, IsOn: true, temperatureF));
         }
         Save(); // snapshot taken inside Save(); I/O outside the lock
     }
@@ -82,7 +85,7 @@ public sealed class StatusTracker : IDisposable
         {
             if (!_relayIsOn) return;
             _relayIsOn = false;
-            Append(new RelayEvent(DateTime.UtcNow, IsOn: false, temperatureF));
+            Append(new RelayEvent(_timeProvider.GetUtcNow().UtcDateTime, IsOn: false, temperatureF));
         }
         Save();
     }
@@ -93,7 +96,7 @@ public sealed class StatusTracker : IDisposable
     {
         lock (_lock)
         {
-            var now = DateTime.UtcNow;
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
             var (onHours, onPercent) = CalculateMonthlyOnTime(now);
 
             // Return events newest-first for the dashboard table
@@ -243,7 +246,7 @@ public sealed class StatusTracker : IDisposable
             Math.Round(totalSeconds / MonthlyWindow.TotalSeconds * 100.0, 1));
     }
 
-    // ── Serialisation model ──────────────────────────────────────────────────
+    // ── Serialization model ──────────────────────────────────────────────────
 
     private sealed class PersistedState
     {

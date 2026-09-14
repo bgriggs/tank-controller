@@ -13,11 +13,12 @@ internal class Service : BackgroundService
     private readonly ILedControl systemLed;
     private readonly ILedControl heatLed;
     private readonly StatusTracker statusTracker;
+    private readonly TimeProvider timeProvider;
 
     private ILogger Logger { get; }
 
     public Service(IConfiguration configuration, ILoggerFactory loggerFactory, IRelayControl relayControl, ITemperature temperatureSource,
-        StatusTracker statusTracker,
+        StatusTracker statusTracker, TimeProvider timeProvider,
         [FromKeyedServices("SystemLed")] ILedControl systemLed,
         [FromKeyedServices("HeatLed")] ILedControl heatLed)
     {
@@ -25,6 +26,7 @@ internal class Service : BackgroundService
         this.relayControl = relayControl;
         this.temperatureSource = temperatureSource;
         this.statusTracker = statusTracker;
+        this.timeProvider = timeProvider;
         this.systemLed = systemLed;
         this.heatLed = heatLed;
         Logger = loggerFactory.CreateLogger(GetType().Name);
@@ -81,11 +83,11 @@ internal class Service : BackgroundService
         relayControl.TurnOff();
         heatLed.TurnOff();
 
-        using var watchdog = new Timer(_ =>
+        using var watchdog = timeProvider.CreateTimer(_ =>
         {
             Logger.LogWarning("Watchdog triggered: loop has not updated in {Interval}ms", intervalMs * 2);
             systemLed.TurnOff();
-        }, null, Timeout.Infinite, Timeout.Infinite);
+        }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
         while (!token.IsCancellationRequested)
         {
@@ -115,7 +117,7 @@ internal class Service : BackgroundService
                 }
 
                 systemLed.TurnOn();
-                watchdog.Change(intervalMs * 2, Timeout.Infinite);
+                watchdog.Change(TimeSpan.FromMilliseconds(intervalMs * 2), Timeout.InfiniteTimeSpan);
             }
             catch (OperationCanceledException)
             {
@@ -130,13 +132,13 @@ internal class Service : BackgroundService
             {
                 try
                 {
-                    await Task.Delay(intervalMs, token);
+                    await Task.Delay(TimeSpan.FromMilliseconds(intervalMs), timeProvider, token);
                 }
                 catch (OperationCanceledException) { }
             }
         }
 
-        watchdog.Change(Timeout.Infinite, Timeout.Infinite);
+        watchdog.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         relayControl.TurnOff();
         heatLed.TurnOff();
         systemLed.TurnOff();
