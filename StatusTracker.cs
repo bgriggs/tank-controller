@@ -9,18 +9,26 @@ namespace TankController;
 /// </summary>
 public sealed record RelayEvent(DateTime Timestamp, bool IsOn, double? TemperatureF);
 
-/// <summary>Point-in-time snapshot returned to the web dashboard.</summary>
+/// <summary>
+/// Point-in-time snapshot returned to the web dashboard. <see cref="Override"/> is the override in force, or null when
+/// the thresholds are in charge. <see cref="TemperatureSource"/> is the sensor whose reading is acted on, "tanks" or
+/// "outside", and <see cref="TemperatureReadAt"/> when that reading was taken; both are null when neither sensor has a
+/// current reading, and <see cref="CurrentTemperatureF"/> is then the last value.
+/// </summary>
 public sealed record StatusSnapshot(
     double? CurrentTemperatureF,
     bool RelayIsOn,
     IReadOnlyList<RelayEvent> RecentEvents,
     double MonthlyOnHours,
     double MonthlyOnPercent,
-    DateTime AsOf);
+    DateTime AsOf,
+    HeaterOverride? Override,
+    string? TemperatureSource,
+    DateTime? TemperatureReadAt);
 
 /// <summary>
-/// Thread-safe store for current temperature, relay state and historical relay events.
-/// Written by <see cref="Service"/> and read by the /api/status endpoint.
+/// Thread-safe store for current temperature, relay state, the override in force and historical relay events.
+/// Written by <see cref="Service"/> and <see cref="HeaterControl"/>, and read by the /api/status endpoint and MQTT.
 /// State is persisted to disk and restored on startup when a <paramref name="dataFilePath"/> is supplied.
 /// </summary>
 public sealed class StatusTracker : IDisposable
@@ -28,6 +36,11 @@ public sealed class StatusTracker : IDisposable
     private readonly object _lock = new();
     private double? _currentTemperatureF;
     private bool _relayIsOn;
+    // Held in memory only, like the override itself: after a restart the thresholds are in charge
+    private HeaterOverride? _override;
+    // In memory only too: after a restart nothing is current until the sensors are read again
+    private string? _temperatureSource;
+    private DateTime? _temperatureReadAt;
 
     // Ordered oldest-first; capped at MaxStoredEvents to bound memory use.
     // 2 000 events covers > 30 days at one toggle per minute – well beyond real usage.
@@ -62,7 +75,7 @@ public sealed class StatusTracker : IDisposable
             Load();
     }
 
-    // ── Writer API (called from the background Service thread) ───────────────
+    // ── Writer API (called from the control loop, and through HeaterControl from MQTT and timer threads) ──
 
     /// <summary>Raised after the temperature is updated or the relay state changes, outside the lock.</summary>
     public event Action? Changed;
@@ -73,8 +86,34 @@ public sealed class StatusTracker : IDisposable
         Changed?.Invoke();
     }
 
-    /// <summary>Records a relay-on transition only when the relay was previously off.</summary>
-    public void RecordRelayOn(double temperatureF)
+    /// <summary>
+    /// Sets the reading the controller acts on: which sensor it came from, its value and when it was taken. With no
+    /// source, neither sensor has a current reading, and the temperature is left as the last value. Raises
+    /// <see cref="Changed"/> only when something changed.
+    /// </summary>
+    public void UpdateReadingInForce(string? source, double? temperatureF, DateTime? readAt)
+    {
+        var changed = false;
+        lock (_lock)
+        {
+            var value = source is null ? _currentTemperatureF : temperatureF;
+            if (source != _temperatureSource || readAt != _temperatureReadAt || value != _currentTemperatureF)
+            {
+                _temperatureSource = source;
+                _temperatureReadAt = readAt;
+                _currentTemperatureF = value;
+                changed = true;
+            }
+        }
+        if (changed)
+            Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Records a relay-on transition only when the relay was previously off. Pass <c>null</c> when the temperature at
+    /// the time isn't known: an override switched the relay on before the first reading, or neither sensor is reading.
+    /// </summary>
+    public void RecordRelayOn(double? temperatureF)
     {
         lock (_lock)
         {
@@ -102,6 +141,13 @@ public sealed class StatusTracker : IDisposable
         Changed?.Invoke();
     }
 
+    /// <summary>Sets the override in force, or <c>null</c> when the thresholds are in charge. Not persisted.</summary>
+    public void SetOverride(HeaterOverride? heaterOverride)
+    {
+        lock (_lock) _override = heaterOverride;
+        Changed?.Invoke();
+    }
+
     // ── Reader API (called from HTTP request threads) ────────────────────────
 
     public StatusSnapshot GetSnapshot()
@@ -120,7 +166,10 @@ public sealed class StatusTracker : IDisposable
                 recent,
                 onHours,
                 onPercent,
-                now);
+                now,
+                _override,
+                _temperatureSource,
+                _temperatureReadAt);
         }
     }
 

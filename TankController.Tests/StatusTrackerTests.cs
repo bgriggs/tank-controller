@@ -80,6 +80,32 @@ public sealed class StatusTrackerTests
     }
 
     [TestMethod]
+    public void RecordRelayOn_WithTemperatureUnknown_RecordsNull()
+    {
+        using var tracker = CreateTracker();
+
+        tracker.RecordRelayOn(temperatureF: null);
+
+        Assert.AreEqual(new RelayEvent(Start.UtcDateTime, IsOn: true, TemperatureF: null), Assert.ContainsSingle(tracker.GetSnapshot().RecentEvents));
+    }
+
+    [TestMethod]
+    public void SetOverride_IsReportedInSnapshot_AndRaisesChanged()
+    {
+        using var tracker = CreateTracker();
+        var changes = 0;
+        tracker.Changed += () => changes++;
+        var heaterOverride = new HeaterOverride(OverrideMode.Off, Start.UtcDateTime, Start.UtcDateTime.AddHours(4));
+
+        tracker.SetOverride(heaterOverride);
+
+        Assert.AreEqual(heaterOverride, tracker.GetSnapshot().Override);
+        tracker.SetOverride(null);
+        Assert.IsNull(tracker.GetSnapshot().Override);
+        Assert.AreEqual(2, changes);
+    }
+
+    [TestMethod]
     public void RecordRelayOff_WhenAlreadyOff_IsIgnored()
     {
         using var tracker = CreateTracker();
@@ -299,6 +325,22 @@ public sealed class StatusTrackerTests
 
         Assert.IsFalse(snapshot.RelayIsOn);
         Assert.AreEqual(new RelayEvent(Start.UtcDateTime.AddMinutes(5), IsOn: false, TemperatureF: null), snapshot.RecentEvents[0]);
+    }
+
+    [TestMethod]
+    public void Persistence_DoesNotSaveTheOverride()
+    {
+        using (var tracker = CreateTracker(persist: true))
+        {
+            tracker.SetOverride(new HeaterOverride(OverrideMode.On, Start.UtcDateTime, Start.UtcDateTime.AddHours(12)));
+            tracker.RecordRelayOn(40);
+            Assert.DoesNotContain("override", File.ReadAllText(DataFile), StringComparison.OrdinalIgnoreCase);
+        }
+
+        using var restored = CreateTracker(persist: true);
+
+        Assert.IsNull(restored.GetSnapshot().Override);
+        Assert.IsTrue(restored.GetSnapshot().RelayIsOn);
     }
 
     [TestMethod]

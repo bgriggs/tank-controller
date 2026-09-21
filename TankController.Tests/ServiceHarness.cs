@@ -15,12 +15,14 @@ internal sealed class ServiceHarness : IAsyncDisposable
     public FakeRelay Relay { get; } = new();
     public FakeLed SystemLed { get; } = new();
     public FakeLed HeatLed { get; } = new();
-    public ScriptedTemperature Temperature { get; } = new();
+    public ScriptedTemperature Temperature { get; } = new(tanksSensorId: 31);
     public SignalingTimeProvider Time { get; } = new();
     public StatusTracker Tracker { get; }
+    public HeaterControl Control { get; }
     public Service Service { get; }
 
-    public ServiceHarness()
+    /// <param name="dataFilePath">Where the status tracker persists its state, or null to keep it in memory.</param>
+    public ServiceHarness(string? dataFilePath = null)
     {
         Configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -35,8 +37,9 @@ internal sealed class ServiceHarness : IAsyncDisposable
                 ["SystemRunningLed"] = "24",
             })
             .Build();
-        Tracker = new StatusTracker(timeProvider: Time);
-        Service = new Service(Configuration, NullLoggerFactory.Instance, Relay, Temperature, Tracker, Time, SystemLed, HeatLed);
+        Tracker = new StatusTracker(dataFilePath, timeProvider: Time);
+        Control = new HeaterControl(Relay, HeatLed, Tracker, Time, NullLoggerFactory.Instance);
+        Service = new Service(Configuration, NullLoggerFactory.Instance, Relay, Temperature, Tracker, Control, Time, SystemLed, HeatLed);
     }
 
     /// <summary>Starts the service and waits for it to request its first reading.</summary>
@@ -77,6 +80,7 @@ internal sealed class ServiceHarness : IAsyncDisposable
     {
         await StopAsync();
         Service.Dispose();
+        Control.Dispose();
         Tracker.Dispose();
     }
 }

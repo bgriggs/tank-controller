@@ -6,12 +6,15 @@ namespace TankController;
 
 public interface ITemperature
 {
+    /// <summary>The longest a reading can take before it gives up.</summary>
+    public TimeSpan ReadTimeout { get; }
+
     public Task<double?> GetTemperatureF(string ip, int port, byte sensorId, ILogger logger, CancellationToken cancellationToken);
 }
 
 internal class VictronTemp : ITemperature
 {
-    private TimeSpan ReadTimeout { get; }
+    public TimeSpan ReadTimeout { get; }
 
     public VictronTemp() : this(TimeSpan.FromSeconds(10)) { }
 

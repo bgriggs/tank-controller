@@ -7,10 +7,19 @@ Monitors outside temperature and enables tank heaters
 - Relay Module (https://www.amazon.com/dp/B0B1ZHXXXD?ref_=ppx_hzsearch_conn_dt_b_fed_asin_title_2)
 
 ## Operation
-The controller connects with Victron Cerbo generic sensors to monitor the outside temperature. If the temperature drops below a certain threshold, the controller activates the relay to turn on the tank heaters. The LED indicators show the status of the system: one for power and one for heater activation.
+The controller reads the tank bay temperature from a sensor on the Victron Cerbo. If the temperature drops below a certain threshold, the controller activates the relay to turn on the tank heaters. The LED indicators show the status of the system: one for power and one for heater activation.
+
+### When the Tanks Sensor Stops Reading
+The controller acts on the Tanks sensor (`SensorVRMInstance`, the "Tanks" RuuviTag, 33) while it's reading. In any round where it gives nothing, the controller also reads a fallback sensor (`FallbackSensorVRMInstance`, the "Outside" RuuviTag, 34 by default). A reading counts as current for two rounds: 2 × (`TempCheckIntervalMs` + 2 × the 10 second read timeout), 160 seconds at the defaults, which rides out one round that misses it.
+
+- Tanks reading current: the thresholds act on it, as always.
+- Tanks reading not current, Outside current: the thresholds act on the Outside reading, unchanged. Outside is usually colder than the tank bay, so this errs toward heat. An outside sensor in direct sun is the exception.
+- Neither current: there's nothing to act on, so the heat goes **on** and stays on until either sensor reads again, then the thresholds take over. Both sensors come through the Cerbo, so a Cerbo outage loses both.
+
+Switching between sensors, and turning the heat on for want of a reading, happen when a reading goes stale, not only when the next round finishes, because a read that fails or hangs never produces one. Each is logged, and each relay change is recorded as a relay event like any other. When the service starts it waits for its first round of readings before falling back to heat, so a restart doesn't flick the heat on.
 
 ## Monitoring and Configuration over MQTT
-The service publishes heater status and thresholds to the MQTT broker set in the `Mqtt` section of `appsettings.json`, and accepts threshold changes. `deploy.ps1` installs Mosquitto on the Pi, listening on port 1883 with anonymous access, so anyone on the network can read status and change thresholds. Leave `Mqtt:Host` empty to turn MQTT off. Changes to the `Mqtt` section take effect after a restart.
+The service publishes heater status and thresholds to the MQTT broker set in the `Mqtt` section of `appsettings.json`, and accepts threshold changes and temporary overrides. `deploy.ps1` installs Mosquitto on the Pi, listening on port 1883 with anonymous access, so anyone on the network can read status, change thresholds and override the heater. Leave `Mqtt:Host` empty to turn MQTT off. Changes to the `Mqtt` section take effect after a restart.
 
 | Topic (default prefix `rv/tank-controller`) | Direction | Retained | Payload |
 |---|---|---|---|
@@ -19,12 +28,14 @@ The service publishes heater status and thresholds to the MQTT broker set in the
 | `rv/tank-controller/config` | Published | Yes | Current thresholds, e.g. `{"TempThresholdDegF":34,"TempThresholdOffDegF":34.5}` |
 | `rv/tank-controller/config/set` | Subscribed | No | JSON with the thresholds to change |
 | `rv/tank-controller/config/set/result` | Published | No | The outcome of each change: `{"success":…,"errors":[…],"config":{…}}` |
+| `rv/tank-controller/override/set` | Subscribed | No | An override request: `{"requestId":…,"mode":…,"minutes":…}` |
+| `rv/tank-controller/override/set/result` | Published | No | The outcome of each request: `{"requestId":…,"success":…,"errors":[…],"override":{…}}` |
 
 Example status (times are UTC):
 ```json
-{"asOf":"2026-09-14T01:20:00.12Z","currentTemperatureF":79.2,"relayIsOn":false,"relayChangedAt":null,"monthlyOnHours":0,"monthlyOnPercent":0}
+{"asOf":"2026-09-14T01:20:00.12Z","currentTemperatureF":79.2,"temperatureSource":"tanks","temperatureReadAt":"2026-09-14T01:19:58.4Z","relayIsOn":false,"relayChangedAt":null,"monthlyOnHours":0,"monthlyOnPercent":0,"override":null}
 ```
-`currentTemperatureF` is the last reading (`null` until the sensor has been read), and `relayChangedAt` is when the relay last switched (`null` if it never has). `monthlyOnHours` and `monthlyOnPercent` cover the past 30 days.
+`temperatureSource` is the sensor whose reading the controller is acting on, `tanks` or `outside` (see [When the Tanks Sensor Stops Reading](#when-the-tanks-sensor-stops-reading)), and `temperatureReadAt` is when that reading was taken. Both are `null` when neither sensor has a current reading, and the heat is then on. `currentTemperatureF` is the value of the reading in force, and while neither is current it stays at the last value, as it always has (`null` until a sensor has been read). Decide whether the controller is reading from `temperatureSource`, not from `currentTemperatureF`. `relayChangedAt` is when the relay last switched (`null` if it never has). `monthlyOnHours` and `monthlyOnPercent` cover the past 30 days. `override` is `null` while the thresholds are in charge, and during an override shows it, e.g. `{"mode":"on","startedAt":"2026-09-21T03:10:00Z","endsAt":"2026-09-21T07:10:00Z"}`.
 
 To watch everything:
 ```
@@ -39,6 +50,20 @@ mosquitto_pub -h tank-controller -t rv/tank-controller/config/set -m '{"TempThre
 The heater turns on at or below `TempThresholdDegF` and off above `TempThresholdOffDegF`. Both must be numbers from -40 to 120, and `TempThresholdOffDegF` can't be below `TempThresholdDegF`. A change is all or nothing: if any value is invalid, nothing changes.
 
 Valid changes are written to `appsettings.json`, keeping its comments, and take effect within a second. Applying them restarts the control loop, so a relay that is on switches off and, if it's still cold enough, straight back on. Don't set the retain flag. A retained change is applied only if the service is connected when it's sent. It then stays on the broker and is rejected each time the service reconnects, so it can't undo later changes, until you clear it with `mosquitto_pub -h tank-controller -t rv/tank-controller/config/set -r -n`. `deploy.ps1` keeps the thresholds currently on the Pi, so a deploy doesn't undo changes made over MQTT; pass `-ResetThresholds` to deploy the repo's values instead.
+
+### Overriding the Thresholds
+An override holds the heater on or off for a while, whatever the thresholds say, then hands it back to them. Publish JSON to `rv/tank-controller/override/set` without the retain flag:
+```
+mosquitto_pub -h tank-controller -t rv/tank-controller/override/set -m '{"requestId":"1","mode":"on","minutes":240}'
+```
+- `mode` is `on`, `off` or `auto`. `on` holds the heater on and `off` holds it off. `auto` ends any override at once and succeeds even when nothing is overridden.
+- `minutes` is a whole number from 1 to 720, required for `on` and `off` and ignored for `auto`. Every override ends by itself at `endsAt` and the thresholds take over; there is no "forever".
+- `requestId` is an optional string, echoed on `rv/tank-controller/override/set/result`, so the sender can match its result. The result's `override` is the override in force afterwards, or `null`. A refused request changes nothing and says why in `errors`.
+- The freeze floor of 33°F can't be overridden. It's checked against the reading in force, which is the Outside sensor's while the Tanks sensor isn't reading. `off` is refused when that reading is at or below the floor, or when neither sensor has a current reading to show it isn't. An `off` override ends when the reading in force reaches 33°F, and the thresholds take over. It also ends when neither sensor has a current reading, and the heat then comes on.
+- Starting, changing or ending an override switches the relay straight to its new state. Unlike a threshold change it doesn't touch `appsettings.json` or restart the control loop, so the relay doesn't drop in passing. Each relay change it causes is published in the status and recorded in the relay events like any other.
+- Overrides are held in memory only. When the service stops or restarts, the override ends and the thresholds are in charge. An override does carry on through a threshold change, although the change's restart still switches the relay off briefly.
+
+Don't set the retain flag. A retained request is applied only if the service is connected when it's sent. The next time the service connects it finds the request still on the broker, and refuses and clears it, so it can't take effect again long after it was sent.
 
 ## Connections
 

@@ -7,18 +7,22 @@ namespace TankController;
 
 internal class Service : BackgroundService
 {
+    // The "Outside" RuuviTag on the Cerbo
+    private const byte DefaultFallbackSensor = 34;
+
     private readonly IConfiguration configuration;
     private readonly IRelayControl relayControl;
     private readonly ITemperature temperatureSource;
     private readonly ILedControl systemLed;
     private readonly ILedControl heatLed;
     private readonly StatusTracker statusTracker;
+    private readonly HeaterControl heaterControl;
     private readonly TimeProvider timeProvider;
 
     private ILogger Logger { get; }
 
     public Service(IConfiguration configuration, ILoggerFactory loggerFactory, IRelayControl relayControl, ITemperature temperatureSource,
-        StatusTracker statusTracker, TimeProvider timeProvider,
+        StatusTracker statusTracker, HeaterControl heaterControl, TimeProvider timeProvider,
         [FromKeyedServices("SystemLed")] ILedControl systemLed,
         [FromKeyedServices("HeatLed")] ILedControl heatLed)
     {
@@ -26,6 +30,7 @@ internal class Service : BackgroundService
         this.relayControl = relayControl;
         this.temperatureSource = temperatureSource;
         this.statusTracker = statusTracker;
+        this.heaterControl = heaterControl;
         this.timeProvider = timeProvider;
         this.systemLed = systemLed;
         this.heatLed = heatLed;
@@ -35,23 +40,32 @@ internal class Service : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            using var restartCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-
-            var changeToken = ((IConfigurationRoot)configuration).GetReloadToken();
-            using var changeReg = changeToken.RegisterChangeCallback(_ =>
+            while (!stoppingToken.IsCancellationRequested)
             {
-                Logger.LogInformation("Configuration changed, restarting service");
-                restartCts.Cancel();
-            }, null);
+                using var restartCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
 
-            await RunAsync(restartCts.Token);
+                var changeToken = ((IConfigurationRoot)configuration).GetReloadToken();
+                using var changeReg = changeToken.RegisterChangeCallback(_ =>
+                {
+                    Logger.LogInformation("Configuration changed, restarting service");
+                    restartCts.Cancel();
+                }, null);
 
-            if (!stoppingToken.IsCancellationRequested)
-            {
-                Logger.LogInformation("Restarting with updated configuration");
+                await RunAsync(restartCts.Token);
+
+                if (!stoppingToken.IsCancellationRequested)
+                {
+                    Logger.LogInformation("Restarting with updated configuration");
+                }
             }
+        }
+        finally
+        {
+            // An override doesn't outlive the service, even one that fails, so the final status shows the thresholds in
+            // charge and no late request can switch the relay
+            heaterControl.Shutdown();
         }
     }
 
@@ -70,6 +84,8 @@ internal class Service : BackgroundService
             Logger.LogWarning($"Temp threshold off ({tempThresholdOffDefF}F) is below temp threshold ({tempThresholdF}F); it is ignored and the relay switches at {tempThresholdF}F with no hysteresis");
         var sensorId = configuration.GetValue<byte>("SensorVRMInstance");
         Logger.LogInformation($"Using VRM sensor ID: {sensorId}");
+        var fallbackSensorId = configuration.GetValue("FallbackSensorVRMInstance", DefaultFallbackSensor);
+        Logger.LogInformation($"Using VRM fallback sensor ID: {fallbackSensorId}");
         var relayControlPin = configuration.GetValue<int>("RelayGPIOPin");
         relayControl.InitializePin(relayControlPin);
         Logger.LogInformation($"Using relay control GPIO pin: {relayControlPin}");
@@ -86,7 +102,6 @@ internal class Service : BackgroundService
         systemLed.InitializePin(systemRunningLed);
         heatLed.InitializePin(heatOnLed);
         heatLed.TurnOff();
-        double? lastTemperature = null;
 
         using var watchdog = timeProvider.CreateTimer(_ =>
         {
@@ -94,43 +109,55 @@ internal class Service : BackgroundService
             systemLed.TurnOff();
         }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
+        // The relay is ready, so from here an override switches it directly rather than waiting for a reading
+        heaterControl.Start(tempThresholdF, tempThresholdOffDefF, TimeSpan.FromMilliseconds(intervalMs), temperatureSource.ReadTimeout);
+
         while (!token.IsCancellationRequested)
         {
             try
             {
-                var temperature = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
-
-                if (temperature.HasValue)
+                double? tanksF = null;
+                Exception? tanksError = null;
+                try
                 {
-                    lastTemperature = temperature;
-                    statusTracker.UpdateTemperature(temperature.Value);
+                    tanksF = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    // Reported once the fallback has had its chance
+                    tanksError = ex;
                 }
 
-                // Turn on relay if temperature is at or below the on threshold
-                if (temperature <= tempThresholdF)
+                // The fallback is read in every round the Tanks sensor gives nothing, not only once its reading is stale,
+                // so it's already current if that happens
+                double? outsideF = null;
+                if (tanksF is null)
                 {
-                    var wasOn = relayControl.IsOn;
-                    relayControl.TurnOn();
-                    // Record right after switching, so an LED failure can't leave the status out of step with the relay
-                    statusTracker.RecordRelayOn(temperature!.Value);
-                    heatLed.TurnOn();
-                    if (!wasOn)
-                        Logger.LogInformation($"Relay turned on: {temperature} <= {tempThresholdF}");
-                }
-                // Turn off relay if temperature is above the off threshold. Only checked when the on
-                // condition is false, so an off threshold set below the on threshold can't toggle the relay.
-                else if (temperature > tempThresholdOffDefF)
-                {
-                    var wasOn = relayControl.IsOn;
-                    relayControl.TurnOff();
-                    statusTracker.RecordRelayOff(temperature!.Value);
-                    heatLed.TurnOff();
-                    if (wasOn)
-                        Logger.LogInformation($"Relay turned off: {temperature} > {tempThresholdOffDefF}");
+                    try
+                    {
+                        outsideF = await temperatureSource.GetTemperatureF(ip, 502, fallbackSensorId, Logger, token);
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        Logger.LogWarning(ex, "Failed to read the fallback sensor");
+                    }
                 }
 
-                systemLed.TurnOn();
-                watchdog.Change(TimeSpan.FromMilliseconds(intervalMs * 2), Timeout.InfiniteTimeSpan);
+                // Every round is reported, failed ones too: acts on the Tanks reading, else the fallback, else turns the
+                // heat on, unless an override is holding the relay on or off
+                heaterControl.ApplyReadings(tanksF, outsideF);
+
+                if (tanksError is not null)
+                {
+                    // Still an error in the main loop, as before: the fallback keeps the heat right, not the sensor
+                    Logger.LogError(tanksError, "Error in main loop");
+                    systemLed.TurnOff();
+                }
+                else
+                {
+                    systemLed.TurnOn();
+                    watchdog.Change(TimeSpan.FromMilliseconds(intervalMs * 2), Timeout.InfiniteTimeSpan);
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -152,9 +179,8 @@ internal class Service : BackgroundService
         }
 
         watchdog.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        relayControl.TurnOff();
-        statusTracker.RecordRelayOff(lastTemperature);
-        heatLed.TurnOff();
+        // Switches the relay and heat LED off, and stops overrides switching them until the loop starts again
+        heaterControl.Stop();
         systemLed.TurnOff();
     }
 }

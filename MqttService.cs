@@ -29,29 +29,46 @@ internal sealed class MqttTopics(string prefix)
     public string Config => $"{root}/config";
     public string ConfigSet => $"{root}/config/set";
     public string ConfigSetResult => $"{root}/config/set/result";
+    public string OverrideSet => $"{root}/override/set";
+    public string OverrideSetResult => $"{root}/override/set/result";
 }
 
-/// <summary>Heater status published to the status topic. Times are UTC.</summary>
+/// <summary>
+/// Heater status published to the status topic. <see cref="TemperatureSource"/> and <see cref="TemperatureReadAt"/> are
+/// null when neither sensor has a current reading; <see cref="CurrentTemperatureF"/> is then the last value.
+/// <see cref="Override"/> is null when the thresholds are in charge. Times are UTC.
+/// </summary>
 internal sealed record MqttStatus(
     DateTime AsOf,
     double? CurrentTemperatureF,
+    string? TemperatureSource,
+    DateTime? TemperatureReadAt,
     bool RelayIsOn,
     DateTime? RelayChangedAt,
     double MonthlyOnHours,
-    double MonthlyOnPercent);
+    double MonthlyOnPercent,
+    HeaterOverride? Override);
 
 /// <summary>Outcome of a threshold edit, published to the config/set/result topic.</summary>
 internal sealed record MqttEditResult(bool Success, IReadOnlyList<string> Errors, HeaterThresholds? Config);
 
 /// <summary>
-/// Publishes heater status and thresholds to MQTT, and applies threshold edits received on config/set.
-/// MQTT problems are logged and retried; they never affect heater control.
+/// Outcome of an override request, published to the override/set/result topic. <see cref="RequestId"/> echoes the
+/// request's, so the sender can tell its result from anyone else's. <see cref="Override"/> is the override in force
+/// afterwards, or null when the thresholds are in charge.
+/// </summary>
+internal sealed record MqttOverrideResult(string? RequestId, bool Success, IReadOnlyList<string> Errors, HeaterOverride? Override);
+
+/// <summary>
+/// Publishes heater status and thresholds to MQTT, and applies threshold edits received on config/set and override
+/// requests received on override/set. MQTT problems are logged and retried; they never affect heater control.
 /// </summary>
 internal sealed class MqttService : BackgroundService
 {
     private const string Online = "online";
     private const string Offline = "offline";
     private const string RetainedEditError = "Retained edits are ignored; publish to config/set without the retain flag";
+    private const string RetainedOverrideError = "Retained override requests are refused; publish to override/set without the retain flag";
 
     private static readonly TimeSpan RepublishInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ReconnectInterval = TimeSpan.FromSeconds(10);
@@ -60,6 +77,7 @@ internal sealed class MqttService : BackgroundService
 
     private readonly StatusTracker status;
     private readonly ConfigEditor configEditor;
+    private readonly HeaterControl heaterControl;
 
     // Wakes the publish loop when status or thresholds change; one pending wake-up covers any number of changes
     private readonly Channel<bool> wake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
@@ -68,12 +86,14 @@ internal sealed class MqttService : BackgroundService
     private IConfiguration Config { get; }
     private ILogger Logger { get; }
 
-    public MqttService(IConfiguration config, ILoggerFactory loggerFactory, StatusTracker status, ConfigEditor configEditor)
+    public MqttService(IConfiguration config, ILoggerFactory loggerFactory, StatusTracker status, ConfigEditor configEditor,
+        HeaterControl heaterControl)
     {
         Config = config;
         Logger = loggerFactory.CreateLogger(GetType().Name);
         this.status = status;
         this.configEditor = configEditor;
+        this.heaterControl = heaterControl;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -119,6 +139,7 @@ internal sealed class MqttService : BackgroundService
                     {
                         await client.ConnectAsync(options, stoppingToken);
                         await client.SubscribeAsync(topics.ConfigSet, MqttQualityOfServiceLevel.AtLeastOnce, operationTimeout.Token);
+                        await client.SubscribeAsync(topics.OverrideSet, MqttQualityOfServiceLevel.AtLeastOnce, operationTimeout.Token);
                         await PublishRetainedAsync(client, topics.Availability, Online, operationTimeout.Token);
                         Interlocked.Exchange(ref configChanged, 1);
                         Logger.LogInformation("Connected to MQTT broker {Host}:{Port}", settings.Host, settings.Port);
@@ -185,6 +206,12 @@ internal sealed class MqttService : BackgroundService
 
     private async Task OnMessageReceivedAsync(IMqttClient client, MqttTopics topics, MqttApplicationMessageReceivedEventArgs e)
     {
+        if (e.ApplicationMessage.Topic == topics.OverrideSet)
+        {
+            await OnOverrideRequestAsync(client, topics, e.ApplicationMessage);
+            return;
+        }
+
         if (e.ApplicationMessage.Topic != topics.ConfigSet)
             return;
 
@@ -230,16 +257,110 @@ internal sealed class MqttService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Applies an override request and answers on override/set/result. Unlike a threshold edit it leaves appsettings.json
+    /// alone, so the control loop doesn't restart: the heater control switches the relay straight to its new state.
+    /// </summary>
+    private async Task OnOverrideRequestAsync(IMqttClient client, MqttTopics topics, MqttApplicationMessage message)
+    {
+        var request = message.ConvertPayloadToString();
+        // An empty message is how a retained request is cleared, by this service or anyone else; there's nothing to answer
+        if (string.IsNullOrEmpty(request))
+            return;
+
+        // A retained request would be refused again on every reconnect, so it's cleared from the broker as well
+        if (message.Retain)
+            await TryPublishAsync(client, topics.OverrideSet, "", retain: true, "clear the retained override request");
+
+        var result = ApplyOverride(request, message.Retain);
+        if (result.Success)
+            Logger.LogInformation("Override requested over MQTT: {Request}", request);
+        else
+            Logger.LogWarning("Rejected override request over MQTT: {Errors}", string.Join("; ", result.Errors));
+
+        await TryPublishAsync(client, topics.OverrideSetResult, JsonSerializer.Serialize(result, JsonOptions), retain: false, "publish the override result");
+    }
+
+    private MqttOverrideResult ApplyOverride(string request, bool retained)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(request);
+        }
+        catch (JsonException ex)
+        {
+            return RefusedOverride(null, $"Request is not valid JSON: {ex.Message}");
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return RefusedOverride(null, "Request must be a JSON object");
+
+            var requestId = root.TryGetProperty("requestId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
+            // Brokers only flag a message retained when it's delivered on subscribing, so this is a request left on the
+            // broker from before, not one just sent
+            if (retained)
+                return RefusedOverride(requestId, RetainedOverrideError);
+
+            var mode = root.TryGetProperty("mode", out var modeValue) && modeValue.ValueKind == JsonValueKind.String ? modeValue.GetString() : null;
+            try
+            {
+                var applied = heaterControl.SetOverride(mode, WholeMinutes(root));
+                return new MqttOverrideResult(requestId, applied.Success, applied.Errors, applied.Override);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to apply override from MQTT");
+                return RefusedOverride(requestId, $"Failed to apply override: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The request's minutes, or null when they're missing or not a whole number, which the heater control refuses for
+    /// "on" and "off" and ignores for "auto".
+    /// </summary>
+    private static int? WholeMinutes(JsonElement request) =>
+        request.TryGetProperty("minutes", out var minutes) && minutes.ValueKind == JsonValueKind.Number
+            && minutes.TryGetDouble(out var value) && value == Math.Floor(value) && value is >= int.MinValue and <= int.MaxValue
+            ? (int)value
+            : null;
+
+    private MqttOverrideResult RefusedOverride(string? requestId, string error) =>
+        new(requestId, false, [error], heaterControl.Current);
+
+    /// <summary>
+    /// Publishes from the message handler at QoS 0, because waiting for an acknowledgement here would block the client's
+    /// receive loop. A retained empty message still clears the topic at QoS 0.
+    /// </summary>
+    private async Task TryPublishAsync(IMqttClient client, string topic, string payload, bool retain, string purpose)
+    {
+        try
+        {
+            await client.PublishStringAsync(topic, payload, MqttQualityOfServiceLevel.AtMostOnce, retain);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Failed to {Purpose}", purpose);
+        }
+    }
+
     private Task PublishStatusAsync(IMqttClient client, MqttTopics topics, CancellationToken cancellationToken)
     {
         var snapshot = status.GetSnapshot();
         var payload = new MqttStatus(
             snapshot.AsOf,
             snapshot.CurrentTemperatureF,
+            snapshot.TemperatureSource,
+            snapshot.TemperatureReadAt,
             snapshot.RelayIsOn,
             snapshot.RecentEvents.Count > 0 ? snapshot.RecentEvents[0].Timestamp : null,
             snapshot.MonthlyOnHours,
-            snapshot.MonthlyOnPercent);
+            snapshot.MonthlyOnPercent,
+            snapshot.Override);
         return PublishRetainedAsync(client, topics.Status, JsonSerializer.Serialize(payload, JsonOptions), cancellationToken);
     }
 
