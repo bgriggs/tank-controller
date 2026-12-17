@@ -33,9 +33,10 @@ internal sealed record OverrideResult(bool Success, IReadOnlyList<string> Errors
 /// control loop reports each round of readings here and override requests arrive from MQTT, so everything that decides
 /// the relay's state happens under one lock.
 /// <para>
-/// The reading acted on is the Tanks sensor's while it's current, else the Outside sensor's, against the same
-/// thresholds: outside is usually colder than the tank bay, so it errs toward heat. With neither current the heat goes
-/// on until one returns, because a reading that has stopped is no reason to leave the tanks unheated.
+/// The reading acted on is the main sensor's while it's current, else the fallback sensor's, against the same
+/// thresholds. Which RuuviTag is which is set in appsettings.json, which makes the Outside
+/// sensor the main one and the Tanks sensor the fallback. With neither current the heat goes on until one returns, because a reading that has stopped is no
+/// reason to leave the tanks unheated.
 /// </para>
 /// <para>
 /// Starting or ending an override switches the relay straight to its new state. Unlike a threshold edit it doesn't
@@ -70,8 +71,12 @@ internal sealed class HeaterControl : IDisposable
     private TimeSpan readingStaleAfter;
 
     // The latest reading from each sensor, kept when a read fails
-    private SensorReading? tanks;
-    private SensorReading? outside;
+    private SensorReading? main;
+    private SensorReading? fallback;
+
+    // What the status and log call each sensor, set when the loop starts
+    private string mainName = ReadingSource.Tanks;
+    private string fallbackName = ReadingSource.Outside;
 
     // From the loop starting until its first round of readings, when neither sensor having a current reading isn't a
     // failure yet, just a loop that hasn't read them
@@ -110,16 +115,20 @@ internal sealed class HeaterControl : IDisposable
     /// <summary>
     /// Called by the control loop once the relay is initialized and off. From here an override switches the relay
     /// directly, and one already in force, kept through a threshold edit's restart, takes hold again at once.
-    /// <paramref name="readTimeout"/> is the longest a reading can take before it gives up.
+    /// <paramref name="readTimeout"/> is the longest a reading can take before it gives up. <paramref name="mainName"/>
+    /// and <paramref name="fallbackName"/> are what the status and log call the two sensors.
     /// </summary>
-    public void Start(double onThresholdF, double offThresholdF, TimeSpan readingInterval, TimeSpan readTimeout)
+    public void Start(double onThresholdF, double offThresholdF, TimeSpan readingInterval, TimeSpan readTimeout,
+        string mainName = ReadingSource.Tanks, string fallbackName = ReadingSource.Outside)
     {
         lock (sync)
         {
+            this.mainName = mainName;
+            this.fallbackName = fallbackName;
             this.onThresholdF = onThresholdF;
             this.offThresholdF = offThresholdF;
             // A reading stays current through one round that misses it. A round is the interval plus up to two reads,
-            // the Tanks sensor and then the fallback, each of which can run to the timeout.
+            // the main sensor and then the fallback, each of which can run to the timeout.
             readingStaleAfter = (readingInterval + readTimeout * 2) * 2;
             running = true;
             startedAt = time.GetTimestamp();
@@ -160,19 +169,19 @@ internal sealed class HeaterControl : IDisposable
     }
 
     /// <summary>
-    /// Acts on a round of readings from the control loop: the Tanks sensor's, and the Outside sensor's when the loop read
+    /// Acts on a round of readings from the control loop: the main sensor's, and the fallback sensor's when the loop read
     /// it. Null for a sensor that gave nothing, failed or wasn't read.
     /// </summary>
-    public void ApplyReadings(double? tanksF, double? outsideF)
+    public void ApplyReadings(double? mainF, double? fallbackF)
     {
         lock (sync)
         {
             var at = time.GetTimestamp();
             var atUtc = time.GetUtcNow().UtcDateTime;
-            if (tanksF is { } tanksValue)
-                tanks = new SensorReading(ReadingSource.Tanks, tanksValue, at, atUtc);
-            if (outsideF is { } outsideValue)
-                outside = new SensorReading(ReadingSource.Outside, outsideValue, at, atUtc);
+            if (mainF is { } mainValue)
+                main = new SensorReading(mainName, mainValue, at, atUtc);
+            if (fallbackF is { } fallbackValue)
+                fallback = new SensorReading(fallbackName, fallbackValue, at, atUtc);
             awaitingFirstRound = false;
             Evaluate();
         }
@@ -230,8 +239,8 @@ internal sealed class HeaterControl : IDisposable
 
     public void Dispose() => deadlineTimer.Dispose();
 
-    /// <summary>The reading acted on: the Tanks sensor's while it's current, else the Outside sensor's, else none.</summary>
-    private SensorReading? InForce() => IsCurrent(tanks) ? tanks : IsCurrent(outside) ? outside : null;
+    /// <summary>The reading acted on: the main sensor's while it's current, else the fallback sensor's, else none.</summary>
+    private SensorReading? InForce() => IsCurrent(main) ? main : IsCurrent(fallback) ? fallback : null;
 
     private bool IsCurrent(SensorReading? reading) =>
         reading is not null && time.GetElapsedTime(reading.At) < readingStaleAfter;
@@ -401,12 +410,12 @@ internal sealed class HeaterControl : IDisposable
         var source = reading?.Source;
         if (source != sourceShown)
         {
-            if (source is null)
-                Logger.LogWarning("Neither the Tanks nor the Outside sensor has a current reading; the heat goes on until one does");
-            else if (source == ReadingSource.Outside)
-                Logger.LogWarning("The Tanks sensor has no current reading; acting on the Outside sensor instead");
+            if (reading is null)
+                Logger.LogWarning("Neither the {Main} nor the {Fallback} sensor has a current reading; the heat goes on until one does", mainName, fallbackName);
+            else if (ReferenceEquals(reading, main))
+                Logger.LogInformation("Acting on the {Main} sensor", mainName);
             else
-                Logger.LogInformation("Acting on the Tanks sensor");
+                Logger.LogWarning("The {Main} sensor has no current reading; acting on the {Fallback} sensor instead", mainName, fallbackName);
             sourceShown = source;
         }
         status.UpdateReadingInForce(source, reading?.ValueF, reading?.AtUtc);

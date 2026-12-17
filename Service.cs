@@ -86,9 +86,11 @@ internal class Service : BackgroundService
         if (tempThresholdOffDefF < tempThresholdF)
             Logger.LogWarning($"Temp threshold off ({tempThresholdOffDefF}F) is below temp threshold ({tempThresholdF}F); it is ignored and the relay switches at {tempThresholdF}F with no hysteresis");
         var sensorId = configuration.GetValue<byte>("SensorVRMInstance");
-        Logger.LogInformation($"Using VRM sensor ID: {sensorId}");
+        var sensorName = configuration.GetValue("SensorName", ReadingSource.Tanks)!;
+        Logger.LogInformation($"Using VRM sensor ID: {sensorId} ({sensorName})");
         var fallbackSensorId = configuration.GetValue("FallbackSensorVRMInstance", DefaultFallbackSensor);
-        Logger.LogInformation($"Using VRM fallback sensor ID: {fallbackSensorId}");
+        var fallbackSensorName = configuration.GetValue("FallbackSensorName", ReadingSource.Outside)!;
+        Logger.LogInformation($"Using VRM fallback sensor ID: {fallbackSensorId} ({fallbackSensorName})");
         var dcSystemLowAmps = configuration.GetValue<double>("DcSystemLowAmps");
         if (dcSystemLowAmps > 0)
             Logger.LogInformation($"Flashing the system LED while the DC system draws under {dcSystemLowAmps}A");
@@ -120,32 +122,32 @@ internal class Service : BackgroundService
         // A round that reads the DC system takes up to that read's timeout longer, so readings are allowed that much more
         // time to stay current
         var roundTime = TimeSpan.FromMilliseconds(intervalMs) + (dcSystemLowAmps > 0 ? dcSystem.ReadTimeout : TimeSpan.Zero);
-        heaterControl.Start(tempThresholdF, tempThresholdOffDefF, roundTime, temperatureSource.ReadTimeout);
+        heaterControl.Start(tempThresholdF, tempThresholdOffDefF, roundTime, temperatureSource.ReadTimeout, sensorName, fallbackSensorName);
 
         while (!token.IsCancellationRequested)
         {
             try
             {
-                double? tanksF = null;
-                Exception? tanksError = null;
+                double? mainF = null;
+                Exception? mainError = null;
                 try
                 {
-                    tanksF = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
+                    mainF = await temperatureSource.GetTemperatureF(ip, 502, sensorId, Logger, token);
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
                 {
                     // Reported once the fallback has had its chance
-                    tanksError = ex;
+                    mainError = ex;
                 }
 
-                // The fallback is read in every round the Tanks sensor gives nothing, not only once its reading is stale,
+                // The fallback is read in every round the main sensor gives nothing, not only once its reading is stale,
                 // so it's already current if that happens
-                double? outsideF = null;
-                if (tanksF is null)
+                double? fallbackF = null;
+                if (mainF is null)
                 {
                     try
                     {
-                        outsideF = await temperatureSource.GetTemperatureF(ip, 502, fallbackSensorId, Logger, token);
+                        fallbackF = await temperatureSource.GetTemperatureF(ip, 502, fallbackSensorId, Logger, token);
                     }
                     catch (Exception ex) when (!token.IsCancellationRequested)
                     {
@@ -153,14 +155,14 @@ internal class Service : BackgroundService
                     }
                 }
 
-                // Every round is reported, failed ones too: acts on the Tanks reading, else the fallback, else turns the
+                // Every round is reported, failed ones too: acts on the main reading, else the fallback, else turns the
                 // heat on, unless an override is holding the relay on or off
-                heaterControl.ApplyReadings(tanksF, outsideF);
+                heaterControl.ApplyReadings(mainF, fallbackF);
 
-                if (tanksError is not null)
+                if (mainError is not null)
                 {
                     // Still an error in the main loop, as before: the fallback keeps the heat right, not the sensor
-                    Logger.LogError(tanksError, "Error in main loop");
+                    Logger.LogError(mainError, "Error in main loop");
                     statusLed.TurnOff();
                 }
                 else

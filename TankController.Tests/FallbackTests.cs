@@ -29,6 +29,32 @@ public sealed class FallbackTests
     }
 
     [TestMethod]
+    public async Task ConfiguredNames_LabelTheReadingInForce_WhenTheMainSensorIsOutside()
+    {
+        await using var harness = new ServiceHarness();
+        harness.Configuration["SensorName"] = "outside";
+        harness.Configuration["FallbackSensorVRMInstance"] = "33";
+        harness.Configuration["FallbackSensorName"] = "tanks";
+        harness.Temperature.OutsideF = 50;
+        await harness.StartAsync();
+        await harness.ReadAsync(30);
+
+        Assert.AreEqual("outside", harness.Tracker.GetSnapshot().TemperatureSource);
+        Assert.IsTrue(harness.Relay.IsOn);
+
+        // The main sensor stops reading until its reading goes stale; the fallback, warm, takes over and turns the heat off
+        await harness.NextIntervalAsync();
+        await harness.ReadAsync(null);
+        await harness.NextIntervalAsync();
+        await harness.ReadAsync(null);
+        await harness.NextIntervalAsync();
+
+        Assert.AreEqual(("10.1.2.3", 502, (byte)33), harness.Temperature.LastFallbackRequest);
+        Assert.AreEqual("tanks", harness.Tracker.GetSnapshot().TemperatureSource);
+        Assert.IsFalse(harness.Relay.IsOn);
+    }
+
+    [TestMethod]
     public async Task TanksNotReading_ActsOnTheOutsideSensor_ThenOnTheTanksSensorWhenItReturns()
     {
         await using var harness = new ServiceHarness();
