@@ -18,6 +18,11 @@ The controller acts on the Tanks sensor (`SensorVRMInstance`, the "Tanks" RuuviT
 
 Switching between sensors, and turning the heat on for want of a reading, happen when a reading goes stale, not only when the next round finishes, because a read that fails or hangs never produces one. Each is logged, and each relay change is recorded as a relay event like any other. When the service starts it waits for its first round of readings before falling back to heat, so a restart doesn't flick the heat on.
 
+### System LED
+The system (power) LED is on while the controller is reading the Tanks sensor, and off after a failed read or when the control loop stops. While it's on, it **flashes** (half a second on, half off) whenever the Cerbo's "DC system", the value on its Overview, draws less than `DcSystemLowAmps` (18 by default). That's too little for the tank heaters to be running, so a flashing LED next to a lit heater LED means the heaters aren't getting power, as with a loose wire on the relay.
+
+The current is the Cerbo's DC system power (Modbus TCP unit 100, register 860) over its battery voltage (register 840), read once a round after the temperature. The Cerbo reports a DC system only when "Has DC system" is turned on in its settings. If the read fails or there's no battery voltage, the LED stays steady and a warning is logged. Set `DcSystemLowAmps` to 0 to turn the check off.
+
 ## Monitoring and Configuration over MQTT
 The service publishes heater status and thresholds to the MQTT broker set in the `Mqtt` section of `appsettings.json`, and accepts threshold changes and temporary overrides. `deploy.ps1` installs Mosquitto on the Pi, listening on port 1883 with anonymous access, so anyone on the network can read status, change thresholds and override the heater. Leave `Mqtt:Host` empty to turn MQTT off. Changes to the `Mqtt` section take effect after a restart.
 

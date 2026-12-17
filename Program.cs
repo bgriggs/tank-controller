@@ -18,6 +18,7 @@ builder.Services.AddSingleton<IRelayControl, RpiRelay>();
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("SystemLed");
 builder.Services.AddKeyedSingleton<ILedControl, RpiLed>("HeatLed");
 builder.Services.AddSingleton<ITemperature, VictronTemp>();
+builder.Services.AddSingleton<IDcSystem, VictronDcSystem>();
 // Shared by the control loop and MQTT, so override requests switch the relay without restarting the loop
 builder.Services.AddSingleton<HeaterControl>();
 builder.Services.AddSingleton(new ConfigEditor(Path.Combine(builder.Environment.ContentRootPath, "appsettings.json")));

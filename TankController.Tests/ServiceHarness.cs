@@ -16,6 +16,7 @@ internal sealed class ServiceHarness : IAsyncDisposable
     public FakeLed SystemLed { get; } = new();
     public FakeLed HeatLed { get; } = new();
     public ScriptedTemperature Temperature { get; } = new(tanksSensorId: 31);
+    public FakeDcSystem DcSystem { get; } = new();
     public SignalingTimeProvider Time { get; } = new();
     public StatusTracker Tracker { get; }
     public HeaterControl Control { get; }
@@ -39,7 +40,7 @@ internal sealed class ServiceHarness : IAsyncDisposable
             .Build();
         Tracker = new StatusTracker(dataFilePath, timeProvider: Time);
         Control = new HeaterControl(Relay, HeatLed, Tracker, Time, NullLoggerFactory.Instance);
-        Service = new Service(Configuration, NullLoggerFactory.Instance, Relay, Temperature, Tracker, Control, Time, SystemLed, HeatLed);
+        Service = new Service(Configuration, NullLoggerFactory.Instance, Relay, Temperature, DcSystem, Tracker, Control, Time, SystemLed, HeatLed);
     }
 
     /// <summary>Starts the service and waits for it to request its first reading.</summary>
